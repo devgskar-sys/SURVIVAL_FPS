@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>FPS - Shooter</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; overflow: hidden; height: 100%; }
+  #game { display: block; width: 100vw; height: 100vh; image-rendering: pixelated; cursor: crosshair; }
+  #hud {
+    position: fixed; left: 0; right: 0; bottom: 0; padding: 10px 18px;
+    display: flex; justify-content: space-between; align-items: flex-end;
+    font-family: 'Courier New', monospace; color: #eee; pointer-events: none;
+    text-shadow: 2px 2px 0 #000;
+  }
+  .stat { font-size: 28px; font-weight: bold; }
+  .stat small { font-size: 13px; display: block; opacity: .7; }
+  #hp { color: #ff5544; }
+  #ammo { color: #ffcc33; }
+  #score { color: #66ddff; }
+  #crosshair {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%);
+    color: #0f0; font: bold 20px monospace; pointer-events: none; text-shadow: 1px 1px 0 #000;
+  }
+  #msg {
+    position: fixed; left: 50%; top: 38%; transform: translate(-50%,-50%);
+    font-family: 'Courier New', monospace; text-align: center; color: #fff;
+    text-shadow: 2px 2px 0 #000; pointer-events: none;
+  }
+  #msg h1 { font-size: 42px; margin: 0 0 8px; letter-spacing: 4px; }
+  #msg p { font-size: 16px; margin: 4px 0; opacity: .85; }
+  #flash {
+    position: fixed; inset: 0; background: #f00; opacity: 0; pointer-events: none;
+    transition: opacity .25s;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="flash"></div>
+<div id="crosshair">+</div>
+<div id="hud">
+  <div class="stat" id="hp"><small>HEALTH</small>100</div>
+  <div class="stat" id="score"><small>SCORE</small>0</div>
+  <div class="stat" id="ammo"><small>AMMO</small>24</div>
+</div>
+<div id="msg">
+  <h1>SURVIVAL FPS</h1>
+  <p>Click to play</p>
+  <p>WASD move &middot; Mouse aim &middot; Left click shoot &middot; R reload</p>
+</div>
+
+<script>
+"use strict";
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const hudHp = document.getElementById('hp');
+const hudAmmo = document.getElementById('ammo');
+const hudScore = document.getElementById('score');
+const msg = document.getElementById('msg');
+const flash = document.getElementById('flash');
+
+const W = 480, H = 270;
+canvas.width = W; canvas.height = H;
+
+const MAP = [
+  "1111111111111111",
+  "1..............1",
+  "1.22..3333..22.1",
+  "1.2......2...2.1",
+  "1......11......1",
+  "1.3....1.......1",
+  "1.3....1..333..1",
+  "1.3.........3..1",
+  "1......2....3..1",
+  "1..22..2.......1",
+  "1...2..2..11...1",
+  "1...2......1...1",
+  "1.....33...1...1",
+  "1..............1",
+  "1.222....333...1",
+  "1111111111111111",
+].map(r => r.split(''));
+const MW = MAP[0].length, MH = MAP.length;
+const isWall = (x, y) => {
+  if (x < 0 || y < 0 || x >= MW || y >= MH) return 1;
+  const c = MAP[y | 0][x | 0];
+  return c === '.' ? 0 : +c;
+};
+
+const player = { x: 1.5, y: 1.5, a: 0.9, hp: 100, ammo: 24, clip: 24, score: 0 };
+const FOV = Math.PI / 3;
+const MOVE_SPEED = 3.2, ROT_SENS = 0.0022;
+
+let enemies = [];
+let gameOver = false, started = false, lastTime = 0;
+let muzzle = 0, hurtCd = 0, reloadT = 0;
+
+function spawnEnemies(n) {
+  enemies = [];
+  let tries = 0;
+  while (enemies.length < n && tries++ < 500) {
+    const x = 1.5 + Math.random() * (MW - 3);
+    const y = 1.5 + Math.random() * (MH - 3);
+    const d = Math.hypot(x - player.x, y - player.y);
+    if (!isWall(x, y) && d > 4) {
+      enemies.push({ x, y, hp: 3, cd: Math.random() * 2, dead: 0, phase: Math.random() * 7 });
+    }
+  }
+}
+
+function reset() {
+  player.x = 1.5; player.y = 1.5; player.a = 0.9;
+  player.hp = 100; player.ammo = 24; player.score = 0;
+  gameOver = false; reloadT = 0;
+  spawnEnemies(8);
+  updateHud();
+}
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyR' && started && !gameOver && reloadT <= 0 && player.ammo < player.clip) {
+    reloadT = 1.2;
+  }
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+canvas.addEventListener('click', () => {
+  if (!started || document.pointerLockElement !== canvas) {
+    canvas.requestPointerLock();
+    return;
+  }
+  if (gameOver) { reset(); msg.style.display = 'none'; return; }
+  shoot();
+});
+
+document.addEventListener('pointerlockchange', () => {
+  const locked = document.pointerLockElement === canvas;
+  if (locked && !started) { started = true; reset(); }
+  msg.style.display = locked && !gameOver ? 'none' : '';
+});
+
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement === canvas && !gameOver) {
+    player.a += e.movementX * ROT_SENS;
+  }
+});
+
+function shoot() {
+  if (player.ammo <= 0 || reloadT > 0) return;
+  player.ammo--;
+  muzzle = 0.08;
+  updateHud();
+
+  let best = null, bestD = Infinity;
+  for (const e of enemies) {
+    if (e.hp <= 0) continue;
+    const dx = e.x - player.x, dy = e.y - player.y;
+    const d = Math.hypot(dx, dy);
+    let da = Math.atan2(dy, dx) - player.a;
+    da = Math.atan2(Math.sin(da), Math.cos(da));
+    if (Math.abs(da) < 0.35 / Math.max(d, 0.5) + 0.03 && d < bestD && lineOfSight(player.x, player.y, e.x, e.y)) {
+      best = e; bestD = d;
+    }
+  }
+  if (best) {
+    best.hp--;
+    if (best.hp <= 0) {
+      best.dead = 0.001;
+      player.score += 100;
+      updateHud();
+      setTimeout(() => { if (!gameOver) addEnemy(); }, 1500);
+    }
+  }
+}
+
+function addEnemy() {
+  for (let t = 0; t < 200; t++) {
+    const x = 1.5 + Math.random() * (MW - 3);
+    const y = 1.5 + Math.random() * (MH - 3);
+    if (!isWall(x, y) && Math.hypot(x - player.x, y - player.y) > 5) {
+      enemies.push({ x, y, hp: 3, cd: 1 + Math.random(), dead: 0, phase: Math.random() * 7 });
+      return;
+    }
+  }
+}
+
+function lineOfSight(x0, y0, x1, y1) {
+  const d = Math.hypot(x1 - x0, y1 - y0);
+  const steps = Math.ceil(d * 8);
+  for (let i = 1; i < steps; i++) {
+    const t = i / steps;
+    if (isWall(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)) return false;
+  }
+  return true;
+}
+
+function tryMove(nx, ny) {
+  const r = 0.25;
+  if (!isWall(nx + r, player.y) && !isWall(nx - r, player.y)) player.x = nx;
+  if (!isWall(player.x, ny + r) && !isWall(player.x, ny - r)) player.y = ny;
+}
+
+function update(dt) {
+  if (gameOver) return;
+
+  let mx = 0, my = 0;
+  if (keys['KeyW'] || keys['ArrowUp'])    { mx += Math.cos(player.a); my += Math.sin(player.a); }
+  if (keys['KeyS'] || keys['ArrowDown'])  { mx -= Math.cos(player.a); my -= Math.sin(player.a); }
+  if (keys['KeyA'])                        { mx += Math.sin(player.a); my -= Math.cos(player.a); }
+  if (keys['KeyD'])                        { mx -= Math.sin(player.a); my += Math.cos(player.a); }
+  const len = Math.hypot(mx, my);
+  if (len > 0) tryMove(player.x + mx / len * MOVE_SPEED * dt, player.y + my / len * MOVE_SPEED * dt);
+
+  if (reloadT > 0) {
+    reloadT -= dt;
+    if (reloadT <= 0) { player.ammo = player.clip; updateHud(); }
+  }
+
+  muzzle = Math.max(0, muzzle - dt);
+  hurtCd = Math.max(0, hurtCd - dt);
+
+  for (const e of enemies) {
+    if (e.hp <= 0) { e.dead += dt; continue; }
+    e.phase += dt;
+    const dx = player.x - e.x, dy = player.y - e.y;
+    const d = Math.hypot(dx, dy);
+    const sees = d < 9 && lineOfSight(e.x, e.y, player.x, player.y);
+
+    if (sees && d > 1.0) {
+      const wob = Math.sin(e.phase * 3) * 0.4;
+      const ang = Math.atan2(dy, dx) + wob;
+      const sp = 1.5 * dt;
+      const nx = e.x + Math.cos(ang) * sp, ny = e.y + Math.sin(ang) * sp;
+      if (!isWall(nx, e.y)) e.x = nx;
+      if (!isWall(e.x, ny)) e.y = ny;
+    }
+
+    e.cd -= dt;
+    if (sees && d < 1.3 && e.cd <= 0) {
+      e.cd = 1.0;
+      damagePlayer(8 + (Math.random() * 6 | 0));
+    }
+  }
+  enemies = enemies.filter(e => e.hp > 0 || e.dead < 0.6);
+}
+
+function damagePlayer(n) {
+  if (hurtCd > 0) return;
+  hurtCd = 0.3;
+  player.hp = Math.max(0, player.hp - n);
+  flash.style.opacity = 0.45;
+  setTimeout(() => flash.style.opacity = 0, 120);
+  updateHud();
+  if (player.hp <= 0) {
+    gameOver = true;
+    msg.innerHTML = `<h1 style="color:#f44">YOU DIED</h1><p>Score: ${player.score}</p><p>Click to retry</p>`;
+    msg.style.display = '';
+  }
+}
+
+function updateHud() {
+  hudHp.innerHTML = `<small>HEALTH</small>${player.hp}`;
+  hudAmmo.innerHTML = `<small>AMMO</small>${reloadT > 0 ? '...' : player.ammo}`;
+  hudScore.innerHTML = `<small>SCORE</small>${player.score}`;
+}
+
+const zbuf = new Float32Array(W);
+const WALL_COLORS = {
+  1: [150, 150, 160], 2: [190, 70, 60], 3: [70, 170, 90],
+};
+
+function castRay(ang) {
+  const dx = Math.cos(ang), dy = Math.sin(ang);
+  let mapX = player.x | 0, mapY = player.y | 0;
+  const dDistX = Math.abs(1 / dx), dDistY = Math.abs(1 / dy);
+  let stepX, stepY, sideX, sideY;
+  if (dx < 0) { stepX = -1; sideX = (player.x - mapX) * dDistX; }
+  else        { stepX = 1;  sideX = (mapX + 1 - player.x) * dDistX; }
+  if (dy < 0) { stepY = -1; sideY = (player.y - mapY) * dDistY; }
+  else        { stepY = 1;  sideY = (mapY + 1 - player.y) * dDistY; }
+
+  let side = 0, tile = 1;
+  for (let i = 0; i < 64; i++) {
+    if (sideX < sideY) { sideX += dDistX; mapX += stepX; side = 0; }
+    else               { sideY += dDistY; mapY += stepY; side = 1; }
+    tile = isWall(mapX, mapY);
+    if (tile) break;
+  }
+  const dist = side === 0 ? sideX - dDistX : sideY - dDistY;
+  return { dist: Math.max(dist, 0.01), side, tile };
+}
+
+function render() {
+  const g = ctx.createLinearGradient(0, 0, 0, H / 2);
+  g.addColorStop(0, '#1a1a2e'); g.addColorStop(1, '#3a3a55');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H / 2);
+  const g2 = ctx.createLinearGradient(0, H / 2, 0, H);
+  g2.addColorStop(0, '#26221c'); g2.addColorStop(1, '#4d4436');
+  ctx.fillStyle = g2; ctx.fillRect(0, H / 2, W, H / 2);
+
+  for (let x = 0; x < W; x++) {
+    const rayA = player.a + Math.atan((x / W - 0.5) * 2 * Math.tan(FOV / 2));
+    const r = castRay(rayA);
+    const corr = r.dist * Math.cos(rayA - player.a); 
+    zbuf[x] = corr;
+    const h = Math.min(H, H / corr);
+    const c = WALL_COLORS[r.tile] || WALL_COLORS[1];
+    const shade = (r.side ? 0.72 : 1) * Math.max(0.15, 1 - corr / 12);
+    ctx.fillStyle = `rgb(${c[0] * shade | 0},${c[1] * shade | 0},${c[2] * shade | 0})`;
+    ctx.fillRect(x, (H - h) / 2, 1, h);
+  }
+
+  const sorted = [...enemies].sort((a, b) =>
+    Math.hypot(b.x - player.x, b.y - player.y) - Math.hypot(a.x - player.x, a.y - player.y));
+  for (const e of sorted) drawEnemy(e);
+
+  drawGun();
+  drawMinimap();
+}
+
+function drawEnemy(e) {
+  const dx = e.x - player.x, dy = e.y - player.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 0.3) return;
+  let da = Math.atan2(dy, dx) - player.a;
+  da = Math.atan2(Math.sin(da), Math.cos(da));
+  if (Math.abs(da) > FOV / 2 + 0.4) return;
+
+  const corr = d * Math.cos(da);
+  const size = Math.min(H * 1.5, H / corr) * 0.7;
+  const sx = (0.5 + Math.tan(da) / (2 * Math.tan(FOV / 2))) * W;
+  const sy = H / 2 + (H / corr) * 0.12;
+
+  const dying = e.hp <= 0;
+  const sc = dying ? Math.max(0, 1 - e.dead / 0.5) : 1;
+  const bob = dying ? 0 : Math.sin(e.phase * 6) * size * 0.03;
+
+  const x0 = Math.max(0, sx - size / 2 | 0), x1 = Math.min(W - 1, sx + size / 2 | 0);
+  let visible = false;
+  for (let x = x0; x <= x1; x += 2) if (zbuf[x] > corr) { visible = true; break; }
+  if (!visible) return;
+
+  ctx.save();
+  ctx.beginPath();
+  for (let x = x0; x <= x1; x++) if (zbuf[x] > corr) ctx.rect(x, 0, 1, H);
+  ctx.clip();
+
+  const s = size * sc;
+  const shade = Math.max(0.35, 1 - corr / 10);
+  const body = dying ? '#661111' : `rgb(${170 * shade | 0},${40 * shade | 0},${140 * shade | 0})`;
+  const eye = `rgb(${255 * shade | 0},${230 * shade | 0},0)`;
+
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.ellipse(sx, sy + bob, s * 0.32, s * 0.42, 0, 0, 7);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(sx - s * 0.22, sy - s * 0.3 + bob); ctx.lineTo(sx - s * 0.32, sy - s * 0.55 + bob); ctx.lineTo(sx - s * 0.1, sy - s * 0.35 + bob);
+  ctx.moveTo(sx + s * 0.22, sy - s * 0.3 + bob); ctx.lineTo(sx + s * 0.32, sy - s * 0.55 + bob); ctx.lineTo(sx + s * 0.1, sy - s * 0.35 + bob);
+  ctx.fill();
+  if (!dying) {
+    ctx.fillStyle = eye;
+    ctx.beginPath();
+    ctx.ellipse(sx - s * 0.11, sy - s * 0.12 + bob, s * 0.05, s * 0.07, 0, 0, 7);
+    ctx.ellipse(sx + s * 0.11, sy - s * 0.12 + bob, s * 0.05, s * 0.07, 0, 0, 7);
+    ctx.fill();
+    ctx.fillStyle = '#300';
+    ctx.fillRect(sx - s * 0.3, sy - s * 0.62 + bob, s * 0.6, 3);
+    ctx.fillStyle = '#f33';
+    ctx.fillRect(sx - s * 0.3, sy - s * 0.62 + bob, s * 0.6 * (e.hp / 3), 3);
+  }
+  ctx.restore();
+}
+
+function drawGun() {
+  const bobX = Math.sin(performance.now() / 300) * 3;
+  const bobY = Math.abs(Math.cos(performance.now() / 300)) * 2;
+  const gx = W / 2 + 40 + bobX, gy = H - 40 + bobY + (reloadT > 0 ? 25 : 0);
+
+  if (muzzle > 0) {
+    ctx.fillStyle = 'rgba(255,220,80,0.9)';
+    ctx.beginPath();
+    ctx.ellipse(gx - 8, gy - 26, 10 + Math.random() * 5, 14 + Math.random() * 6, 0, 0, 7);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#222';
+  ctx.fillRect(gx - 14, gy - 24, 12, 34);
+  ctx.fillStyle = '#333';
+  ctx.fillRect(gx - 12, gy - 24, 3, 34);
+  ctx.fillStyle = '#3a3a3f';
+  ctx.fillRect(gx - 20, gy + 4, 26, 40);
+  ctx.fillStyle = '#2a2a2e';
+  ctx.fillRect(gx - 20, gy + 14, 26, 6);
+}
+
+function drawMinimap() {
+  const s = 4, ox = 8, oy = 8;
+  ctx.globalAlpha = 0.75;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(ox - 2, oy - 2, MW * s + 4, MH * s + 4);
+  for (let y = 0; y < MH; y++)
+    for (let x = 0; x < MW; x++)
+      if (isWall(x, y)) {
+        const c = WALL_COLORS[isWall(x, y)];
+        ctx.fillStyle = `rgb(${c[0]},${c[1]},${c[2]})`;
+        ctx.fillRect(ox + x * s, oy + y * s, s, s);
+      }
+  for (const e of enemies) if (e.hp > 0) {
+    ctx.fillStyle = '#f0f';
+    ctx.fillRect(ox + e.x * s - 1, oy + e.y * s - 1, 3, 3);
+  }
+  ctx.fillStyle = '#0f0';
+  ctx.fillRect(ox + player.x * s - 1, oy + player.y * s - 1, 3, 3);
+  ctx.strokeStyle = '#0f0';
+  ctx.beginPath();
+  ctx.moveTo(ox + player.x * s, oy + player.y * s);
+  ctx.lineTo(ox + (player.x + Math.cos(player.a) * 2) * s, oy + (player.y + Math.sin(player.a) * 2) * s);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+
+function frame(t) {
+  const dt = Math.min(0.05, (t - lastTime) / 1000);
+  lastTime = t;
+  if (started) update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
